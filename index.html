@@ -1199,7 +1199,7 @@
             <span class="sync-dot"></span>
             <span id="syncStatusText">Cục bộ / Demo</span>
           </button>
-          <button type="button" class="mini-btn yellow" onclick="syncPullFromGas()">🔄 Làm mới</button>
+          <button type="button" class="mini-btn yellow" onclick="syncPullFromGas(true)">🔄 Làm mới</button>
           <button type="button" class="mini-btn" onclick="resetDemoData()">Nạp Demo</button>
           <button type="button" class="mini-btn" onclick="exportCsvReport()">Xuất CSV</button>
         </div>
@@ -1706,8 +1706,10 @@ function doPost(e) {
   </div>
 
   <script>
-    const STORAGE_KEY = "CXCN_TUNG_LINH_TICKETS_V1";
+    const STORAGE_KEY = "CXCN_TUNG_LINH_TICKETS_V2";
     const SYNC_URL_KEY = "CXCN_TUNG_LINH_GAS_URL_V1";
+    const LOCKED_IDS_KEY = "CXCN_TUNG_LINH_LOCKED_IDS_V2";
+    const BACKUP_NAME_PREFIX = "CXCN_BACKUP_V2::";
     const DEFAULT_GAS_URL = "https://script.google.com/macros/s/AKfycbxkb8Mv62c3bMsFL_NiYq-59VM-IbYnPyohxSXjxDWPILUbdYOqj2pjeFGa66U1kf5uKg/exec";
 
     const INVENTORY_CATEGORIES = [
@@ -1896,7 +1898,7 @@ function doPost(e) {
       selectRequestCategory("led");
       updateSyncPillUI();
       renderAll();
-      syncPullFromGas();
+      // Chỉ cập nhật khi bạn chủ động bấm nút Làm mới hoặc mở lại trang
 
       // Hỗ trợ dán ảnh trực tiếp Ctrl+V khi ở mục 5
       document.addEventListener("paste", function (e) {
@@ -1962,24 +1964,109 @@ function doPost(e) {
       updateInventoryCategoryCount();
     }
 
-    function loadTicketsFromStorage() {
+
+    function writeMultiLayerStore(key, obj) {
+      const str = JSON.stringify(obj);
+      try { localStorage.setItem(key, str); } catch (e) {}
+      try { sessionStorage.setItem(key, str); } catch (e) {}
       try {
-        const raw = localStorage.getItem(STORAGE_KEY);
-        if (raw) {
-          const parsed = JSON.parse(raw);
-          if (Array.isArray(parsed)) {
-            state.tickets = parsed;
-            return;
-          }
+        if (key === STORAGE_KEY) {
+          window.name = BACKUP_NAME_PREFIX + encodeURIComponent(str.slice(0, 1500000));
         }
-      } catch (err) {}
+      } catch (e) {}
+    }
+
+    function readMultiLayerStore(key) {
+      const sources = [];
+      try {
+        const v1 = localStorage.getItem(key);
+        if (v1) sources.push(JSON.parse(v1));
+      } catch (e) {}
+      try {
+        const v2 = sessionStorage.getItem(key);
+        if (v2) sources.push(JSON.parse(v2));
+      } catch (e) {}
+      if (key === STORAGE_KEY) {
+        try {
+          if (typeof window.name === "string" && window.name.startsWith(BACKUP_NAME_PREFIX)) {
+            const rawName = decodeURIComponent(window.name.slice(BACKUP_NAME_PREFIX.length));
+            if (rawName) sources.push(JSON.parse(rawName));
+          }
+        } catch (e) {}
+      }
+      for (let i = 0; i < sources.length; i++) {
+        if (Array.isArray(sources[i]) && sources[i].length > 0) {
+          return sources[i];
+        }
+      }
+      return sources.length > 0 ? sources[0] : null;
+    }
+
+    function getLockedTicketIds() {
+      const arr = readMultiLayerStore(LOCKED_IDS_KEY);
+      return Array.isArray(arr) ? arr : [];
+    }
+
+    function markTicketAsHandled(ticketId) {
+      const ids = new Set(getLockedTicketIds());
+      ids.add(ticketId);
+      writeMultiLayerStore(LOCKED_IDS_KEY, Array.from(ids));
+    }
+
+    function appendTicketHistory(t, actionText, statusText, noteText) {
+      if (!Array.isArray(t.history)) t.history = [];
+      t.history.unshift({
+        time: formatNowVi(),
+        action: actionText,
+        status: statusText,
+        note: noteText || ""
+      });
+    }
+
+    function mergeTicketsPreservingHandled(remoteTickets, localTickets) {
+      const lockedIds = new Set(getLockedTicketIds());
+      const localMap = new Map((localTickets || []).map((t) => [t.id, t]));
+      const merged = [];
+      const seen = new Set();
+
+      (remoteTickets || []).forEach((rt) => {
+        if (!rt || !rt.id) return;
+        seen.add(rt.id);
+        const loc = localMap.get(rt.id);
+        if ((lockedIds.has(rt.id) || (loc && loc.status === "Đã xử lý")) && loc) {
+          merged.push(loc);
+        } else if (loc && loc.history && loc.history.length > 0 && (!rt.history || rt.history.length === 0)) {
+          merged.push({ ...rt, history: loc.history });
+        } else {
+          merged.push(rt);
+        }
+      });
+
+      (localTickets || []).forEach((lt) => {
+        if (lt && lt.id && !seen.has(lt.id)) {
+          merged.unshift(lt);
+        }
+      });
+
+      return merged;
+    }
+
+    function loadTicketsFromStorage() {
+      const loaded = readMultiLayerStore(STORAGE_KEY);
+      if (Array.isArray(loaded) && loaded.length > 0) {
+        state.tickets = loaded;
+        return;
+      }
       state.tickets = JSON.parse(JSON.stringify(DEMO_TICKETS));
+      state.tickets.forEach((t) => {
+        appendTicketHistory(t, "Khởi tạo yêu cầu", t.status, t.responseNote || t.note || "");
+      });
       saveTicketsToStorage(false);
     }
 
     function saveTicketsToStorage(pushToCloud = true) {
       try {
-        localStorage.setItem(STORAGE_KEY, JSON.stringify(state.tickets));
+        writeMultiLayerStore(STORAGE_KEY, state.tickets);
       } catch (err) {
         showToast("Cảnh báo: Dung lượng trình duyệt đầy, hãy bớt ảnh lớn.");
       }
@@ -2282,15 +2369,17 @@ function doPost(e) {
         };
       }
 
+      const createdTime = formatNowVi();
       const newTicket = {
         id: "TK-" + Math.floor(1000 + Math.random() * 9000),
         category: cat,
-        createdAt: formatNowVi(),
+        createdAt: createdTime,
         senderName,
         storeCode,
         note: senderNote,
         status: "Chờ xử lý",
         responseNote: "",
+        history: [{ time: createdTime, action: "Gửi yêu cầu mới", status: "Chờ xử lý", note: senderNote }],
         payload
       };
 
@@ -2391,7 +2480,7 @@ function doPost(e) {
     }
 
     // QUICK COMPLETE & MODAL STATUS UPDATE
-    function quickCompleteTicket(ticketId) {
+    async function quickCompleteTicket(ticketId) {
       const t = state.tickets.find((x) => x.id === ticketId);
       if (!t) return;
       t.status = "Đã xử lý";
@@ -2399,9 +2488,12 @@ function doPost(e) {
         t.responseNote = "Đã hoàn tất xử lý.";
       }
       t.updatedAt = formatNowVi();
-      saveTicketsToStorage(true);
+      appendTicketHistory(t, "Bấm Hoàn tất", "Đã xử lý", t.responseNote);
+      markTicketAsHandled(t.id);
+      saveTicketsToStorage(false);
       renderAll();
-      showToast(`Đã bấm Hoàn tất cho ${t.id} — Quản lý đã xem được kết quả!`);
+      showToast(`Đã lưu & ghi lịch sử hoàn tất cho ${t.id}!`);
+      await syncPushToGas();
     }
 
     function openStatusModal(ticketId, presetStatus = null) {
@@ -2445,6 +2537,8 @@ function doPost(e) {
       t.status = newStatus;
       t.responseNote = note || (newStatus === "Đã xử lý" ? "Đã xử lý hoàn tất." : "Đang chờ xử lý.");
       t.updatedAt = formatNowVi();
+      appendTicketHistory(t, "Cập nhật trạng thái", newStatus, t.responseNote);
+      markTicketAsHandled(t.id);
       saveTicketsToStorage(true);
       closeStatusModal();
       renderAll();
@@ -2556,11 +2650,19 @@ function doPost(e) {
       const detailHtml = renderCategorySpecificDetail(t);
       const copyText = buildQuickCopyString(t);
 
+      const historyItems = Array.isArray(t.history) && t.history.length > 0
+        ? `<div style="margin-top:6px; padding-top:6px; border-top:1px dashed rgba(0,0,0,0.14); font-size:11.5px;">
+             <strong>Lịch sử hoàn tất & xử lý:</strong>
+             ${t.history.map((h) => `<div>• <strong>${escapeHtml(h.time || "")}</strong> — ${escapeHtml(h.action || "")}: <strong>${escapeHtml(h.status || "")}</strong>${h.note ? ` (${escapeHtml(h.note)})` : ""}</div>`).join("")}
+           </div>`
+        : "";
+
       const responseHtml =
-        t.responseNote || t.status === "Đã xử lý"
+        t.responseNote || t.status === "Đã xử lý" || (Array.isArray(t.history) && t.history.length > 0)
           ? `<div class="response-box ${respClass}">
                <strong>Kết quả / Phản hồi từ Tùng Linh:</strong> ${escapeHtml(t.responseNote || "Đã hoàn tất xử lý.")}
                ${t.updatedAt ? `<span style="font-size:11px; opacity:0.8;"> (${escapeHtml(t.updatedAt)})</span>` : ""}
+               ${historyItems}
              </div>`
           : `<div class="response-box wait-resp"><strong>Tình trạng:</strong> Đang chờ Tùng Linh xử lý...</div>`;
 
@@ -2750,20 +2852,25 @@ function doPost(e) {
       showToast("Đã chuyển về lưu cục bộ trên trình duyệt.");
     }
 
-    async function syncPullFromGas() {
+    async function syncPullFromGas(isManual = false) {
       const url = localStorage.getItem(SYNC_URL_KEY) || DEFAULT_GAS_URL;
       if (!url) return;
       try {
-        const res = await fetch(url, { method: "GET" });
+        const bustUrl = url + (url.indexOf("?") === -1 ? "?_t=" : "&_t=") + Date.now();
+        const res = await fetch(bustUrl, { method: "GET", cache: "no-store" });
         const data = await res.json();
-        if (data && data.ok && Array.isArray(data.tickets) && data.tickets.length > 0) {
-          state.tickets = data.tickets;
-          localStorage.setItem(STORAGE_KEY, JSON.stringify(state.tickets));
-          renderAll();
-          showToast("Đã kéo dữ liệu mới nhất từ Google Sheet!");
+        if (data && data.ok && Array.isArray(data.tickets)) {
+          if (data.tickets.length > 0) {
+            state.tickets = mergeTicketsPreservingHandled(data.tickets, state.tickets);
+            localStorage.setItem(STORAGE_KEY, JSON.stringify(state.tickets));
+            renderAll();
+            if (isManual) showToast("Đã cập nhật ticket mới & giữ nguyên các case bạn đã xử lý!");
+          } else if (isManual) {
+            showToast("Google Sheet hiện chưa có dữ liệu ticket.");
+          }
         }
       } catch (err) {
-        showToast("Không thể đọc từ Web App URL (kiểm tra quyền triển khai).");
+        showToast("⚠️ Không đọc được dữ liệu từ Google Sheet!");
       }
     }
 
@@ -2771,13 +2878,16 @@ function doPost(e) {
       const url = localStorage.getItem(SYNC_URL_KEY) || DEFAULT_GAS_URL;
       if (!url) return;
       try {
-        await fetch(url, {
+        const res = await fetch(url, {
           method: "POST",
           mode: "no-cors",
           headers: { "Content-Type": "text/plain;charset=utf-8" },
           body: JSON.stringify({ tickets: state.tickets })
         });
-      } catch (err) {}
+        showToast("Đã đồng bộ lên Google Sheet!");
+      } catch (err) {
+        showToast("⚠️ Lỗi gửi lên Google Sheet! Kiểm tra mạng hoặc quyền Web App.");
+      }
     }
 
     function copyGasSnippet() {
