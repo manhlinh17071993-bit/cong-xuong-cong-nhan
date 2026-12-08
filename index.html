@@ -1658,37 +1658,184 @@
           <label class="field-label" style="margin:0;">Mã Google Apps Script mẫu (Code.gs)</label>
           <button type="button" class="btn-sm" onclick="copyGasSnippet()">Copy Code.gs</button>
         </div>
-        <pre class="code-snippet" id="gasSnippetCode">const SHEET_NAME = "Tickets";
+        <pre class="code-snippet" id="gasSnippetCode">const TICKETS_SHEET = "Tickets";
+const AUDIT_SHEET = "Audit_Log";
+
+const TICKET_HEADERS = [
+  "id",
+  "json_data",
+  "updated_at",
+  "category",
+  "created_at",
+  "sender_name",
+  "store_code",
+  "status",
+  "response_note",
+  "history_text"
+];
+
+const AUDIT_HEADERS = [
+  "logged_at",
+  "ticket_id",
+  "action",
+  "status",
+  "category",
+  "sender_name",
+  "store_code",
+  "response_note",
+  "raw_json"
+];
+
+function getCatLabel_(cat) {
+  const map = {
+    led: "1. Khai báo LED",
+    transfer: "2. Tạo lệnh chuyển kho",
+    attendance: "3. Xác nhận công",
+    inventory: "4. Tạo yêu cầu kiểm kê",
+    leave: "5. Duyệt phép"
+  };
+  return map[cat] || cat || "";
+}
+
+function formatHistoryText_(t) {
+  if (!Array.isArray(t.history) || t.history.length === 0) return "";
+  return t.history
+    .map(h =&gt; `[${h.time || ""}] ${h.action || ""}: ${h.status || ""}${h.note ? " (" + h.note + ")" : ""}`)
+    .join(" | ");
+}
+
+function ensureSheetHeader_(sh, headers) {
+  if (sh.getLastRow() === 0) {
+    sh.appendRow(headers);
+    return;
+  }
+  const firstRow = sh.getRange(1, 1, 1, headers.length).getValues()[0];
+  if (firstRow[0] !== headers[0]) {
+    sh.insertRowBefore(1);
+    sh.getRange(1, 1, 1, headers.length).setValues([headers]);
+  } else if (!firstRow[headers.length - 1]) {
+    sh.getRange(1, 1, 1, headers.length).setValues([headers]);
+  }
+}
+
+function buildTicketRow_(t) {
+  return [
+    String(t.id || "").trim(),
+    JSON.stringify(t),
+    t.updatedAt || new Date().toISOString(),
+    getCatLabel_(t.category),
+    t.createdAt || "",
+    t.senderName || "",
+    t.storeCode || "",
+    t.status || "Chờ xử lý",
+    t.responseNote || "",
+    formatHistoryText_(t)
+  ];
+}
+
+function appendAuditLog_(ss, t, actionLabel) {
+  const auditSh = ss.getSheetByName(AUDIT_SHEET) || ss.insertSheet(AUDIT_SHEET);
+  ensureSheetHeader_(auditSh, AUDIT_HEADERS);
+  auditSh.appendRow([
+    new Date().toISOString(),
+    String(t.id || "").trim(),
+    actionLabel || "UPSERT",
+    t.status || "Chờ xử lý",
+    getCatLabel_(t.category),
+    t.senderName || "",
+    t.storeCode || "",
+    t.responseNote || "",
+    JSON.stringify(t)
+  ]);
+}
 
 function doGet(e) {
   const ss = SpreadsheetApp.getActiveSpreadsheet();
-  let sh = ss.getSheetByName(SHEET_NAME) || ss.insertSheet(SHEET_NAME);
-  const rows = sh.getDataRange().getValues();
+  const sh = ss.getSheetByName(TICKETS_SHEET) || ss.insertSheet(TICKETS_SHEET);
+  ensureSheetHeader_(sh, TICKET_HEADERS);
+
+  const lastRow = sh.getLastRow();
   const tickets = [];
-  for (let i = 1; i &lt; rows.length; i++) {
-    if (rows[i][1]) {
-      try { tickets.push(JSON.parse(rows[i][1])); } catch (err) {}
+  if (lastRow &gt;= 2) {
+    const rows = sh.getRange(2, 1, lastRow - 1, 2).getValues();
+    for (let i = 0; i &lt; rows.length; i++) {
+      if (rows[i][1]) {
+        try {
+          tickets.push(JSON.parse(rows[i][1]));
+        } catch (err) {}
+      }
     }
   }
-  return ContentService.createTextOutput(JSON.stringify({ ok: true, tickets }))
+
+  return ContentService.createTextOutput(JSON.stringify({ ok: true, tickets: tickets }))
     .setMimeType(ContentService.MimeType.JSON);
 }
 
 function doPost(e) {
-  const payload = JSON.parse(e.postData.contents || "{}");
-  const ss = SpreadsheetApp.getActiveSpreadsheet();
-  let sh = ss.getSheetByName(SHEET_NAME) || ss.insertSheet(SHEET_NAME);
-  if (sh.getLastRow() === 0) {
-    sh.appendRow(["id", "json_data", "updated_at"]);
+  const lock = LockService.getScriptLock();
+  lock.waitLock(20000);
+  try {
+    const rawBody = (e &amp;&amp; e.postData &amp;&amp; e.postData.contents) ? e.postData.contents : "{}";
+    const payload = JSON.parse(rawBody);
+    const actionLabel = payload.action || "upsert";
+
+    const ss = SpreadsheetApp.getActiveSpreadsheet();
+    const sh = ss.getSheetByName(TICKETS_SHEET) || ss.insertSheet(TICKETS_SHEET);
+    ensureSheetHeader_(sh, TICKET_HEADERS);
+
+    const incoming = [];
+    if (payload.ticket &amp;&amp; payload.ticket.id) {
+      incoming.push(payload.ticket);
+    } else if (Array.isArray(payload.tickets)) {
+      payload.tickets.forEach(t =&gt; {
+        if (t &amp;&amp; t.id) incoming.push(t);
+      });
+    }
+
+    const lastRow = sh.getLastRow();
+    const idToRowMap = {};
+    const existingObjMap = {};
+
+    if (lastRow &gt;= 2) {
+      const existingData = sh.getRange(2, 1, lastRow - 1, 2).getValues();
+      for (let i = 0; i &lt; existingData.length; i++) {
+        const rowId = String(existingData[i][0] || "").trim();
+        if (rowId) {
+          idToRowMap[rowId] = i + 2;
+          try {
+            existingObjMap[rowId] = JSON.parse(existingData[i][1]);
+          } catch (err) {}
+        }
+      }
+    }
+
+    const savedIds = [];
+    incoming.forEach(t =&gt; {
+      const tid = String(t.id || "").trim();
+      if (!tid) return;
+
+      if (idToRowMap[tid]) {
+        const oldT = existingObjMap[tid] || {};
+        if (Array.isArray(oldT.history) &amp;&amp; oldT.history.length &gt; (Array.isArray(t.history) ? t.history.length : 0)) {
+          t.history = oldT.history;
+        }
+        sh.getRange(idToRowMap[tid], 1, 1, TICKET_HEADERS.length).setValues([buildTicketRow_(t)]);
+        appendAuditLog_(ss, t, actionLabel + "_UPDATE");
+      } else {
+        sh.appendRow(buildTicketRow_(t));
+        const newRowIdx = sh.getLastRow();
+        idToRowMap[tid] = newRowIdx;
+        existingObjMap[tid] = t;
+        appendAuditLog_(ss, t, actionLabel + "_INSERT");
+      }
+      savedIds.push(tid);
+    });
+
+    return ContentService.createTextOutput(JSON.stringify({ ok: true, savedIds: savedIds }))
+      .setMimeType(ContentService.MimeType.JSON);
+  } finally {
+    lock.releaseLock();
   }
-  const list = Array.isArray(payload.tickets) ? payload.tickets : [];
-  sh.clearContents();
-  sh.appendRow(["id", "json_data", "updated_at"]);
-  list.forEach(t =&gt; {
-    sh.appendRow([t.id, JSON.stringify(t), new Date().toISOString()]);
-  });
-  return ContentService.createTextOutput(JSON.stringify({ ok: true, count: list.length }))
-    .setMimeType(ContentService.MimeType.JSON);
 }</pre>
       </div>
     </div>
@@ -1709,6 +1856,7 @@ function doPost(e) {
     const STORAGE_KEY = "CXCN_TUNG_LINH_TICKETS_V2";
     const SYNC_URL_KEY = "CXCN_TUNG_LINH_GAS_URL_V1";
     const LOCKED_IDS_KEY = "CXCN_TUNG_LINH_LOCKED_IDS_V2";
+    const OUTBOX_KEY = "CXCN_TUNG_LINH_OUTBOX_V1";
     const BACKUP_NAME_PREFIX = "CXCN_BACKUP_V2::";
     const DEFAULT_GAS_URL = "https://script.google.com/macros/s/AKfycbxkb8Mv62c3bMsFL_NiYq-59VM-IbYnPyohxSXjxDWPILUbdYOqj2pjeFGa66U1kf5uKg/exec";
 
@@ -1898,7 +2046,11 @@ function doPost(e) {
       selectRequestCategory("led");
       updateSyncPillUI();
       renderAll();
-      // Chỉ cập nhật khi bạn chủ động bấm nút Làm mới hoặc mở lại trang
+      syncPullFromGas(false);
+      window.addEventListener("online", () => {
+        showToast("Đã có mạng trở lại, đang đẩy các yêu cầu chờ...");
+        syncPullFromGas(false);
+      });
 
       // Hỗ trợ dán ảnh trực tiếp Ctrl+V khi ở mục 5
       document.addEventListener("paste", function (e) {
@@ -2077,9 +2229,9 @@ function doPost(e) {
 
     function resetDemoData() {
       state.tickets = JSON.parse(JSON.stringify(DEMO_TICKETS));
-      saveTicketsToStorage(true);
+      saveTicketsToStorage(false);
       renderAll();
-      showToast("Đã nạp lại dữ liệu Demo chuẩn 5 loại yêu cầu!");
+      showToast("Đã nạp dữ liệu Demo trên máy (không ghi đè Google Sheet)!");
     }
 
     // NAVIGATION
@@ -2384,10 +2536,11 @@ function doPost(e) {
       };
 
       state.tickets.unshift(newTicket);
-      saveTicketsToStorage(true);
+      saveTicketsToStorage(false);
       resetCategoryInputs(cat);
       renderAll();
-      showToast(`Đã gửi yêu cầu ${newTicket.id} thành công!`);
+      showToast(`Đang gửi yêu cầu ${newTicket.id} lên Google Sheet...`);
+      syncUpsertTicket(newTicket);
     }
 
     function resetCategoryInputs(cat) {
@@ -2493,7 +2646,7 @@ function doPost(e) {
       saveTicketsToStorage(false);
       renderAll();
       showToast(`Đã lưu & ghi lịch sử hoàn tất cho ${t.id}!`);
-      await syncPushToGas();
+      await syncUpsertTicket(t);
     }
 
     function openStatusModal(ticketId, presetStatus = null) {
@@ -2539,10 +2692,11 @@ function doPost(e) {
       t.updatedAt = formatNowVi();
       appendTicketHistory(t, "Cập nhật trạng thái", newStatus, t.responseNote);
       markTicketAsHandled(t.id);
-      saveTicketsToStorage(true);
+      saveTicketsToStorage(false);
       closeStatusModal();
       renderAll();
       showToast(`Đã cập nhật ${t.id}: ${newStatus}`);
+      syncUpsertTicket(t);
     }
 
     // RENDERING
@@ -2823,9 +2977,10 @@ function doPost(e) {
       const url = localStorage.getItem(SYNC_URL_KEY) || DEFAULT_GAS_URL;
       const pill = document.getElementById("syncStatusBtn");
       const txt = document.getElementById("syncStatusText");
+      const outboxCount = Object.keys(getOutboxMap()).length;
       if (url) {
         pill.classList.add("connected");
-        txt.textContent = "Đã nối Google Sheet";
+        txt.textContent = outboxCount > 0 ? `Đang đồng bộ (${outboxCount})` : "Google Sheet An Toàn";
       } else {
         pill.classList.remove("connected");
         txt.textContent = "Cục bộ / Demo";
@@ -2852,25 +3007,141 @@ function doPost(e) {
       showToast("Đã chuyển về lưu cục bộ trên trình duyệt.");
     }
 
+    function getOutboxMap() {
+      try {
+        const raw = localStorage.getItem(OUTBOX_KEY);
+        const obj = raw ? JSON.parse(raw) : {};
+        return obj && typeof obj === "object" ? obj : {};
+      } catch (e) {
+        return {};
+      }
+    }
+
+    function setOutboxMap(mapObj) {
+      try {
+        localStorage.setItem(OUTBOX_KEY, JSON.stringify(mapObj || {}));
+      } catch (e) {}
+      updateSyncPillUI();
+    }
+
+    function enqueueOutboxTicket(ticketObj) {
+      if (!ticketObj || !ticketObj.id) return;
+      const box = getOutboxMap();
+      box[ticketObj.id] = ticketObj;
+      setOutboxMap(box);
+    }
+
+    function removeFromOutboxByIds(ids) {
+      if (!Array.isArray(ids) || ids.length === 0) return;
+      const box = getOutboxMap();
+      let changed = false;
+      ids.forEach((id) => {
+        if (box[id]) {
+          delete box[id];
+          changed = true;
+        }
+      });
+      if (changed) setOutboxMap(box);
+    }
+
+    async function postPayloadToGas(url, payloadObj) {
+      const bodyStr = JSON.stringify(payloadObj);
+      try {
+        const res = await fetch(url, {
+          method: "POST",
+          headers: { "Content-Type": "text/plain;charset=utf-8" },
+          body: bodyStr
+        });
+        if (res && res.ok) {
+          const data = await res.json();
+          if (data && data.ok) {
+            return { confirmed: true, savedIds: data.savedIds || [] };
+          }
+        }
+      } catch (corsErr) {
+        await fetch(url, {
+          method: "POST",
+          mode: "no-cors",
+          headers: { "Content-Type": "text/plain;charset=utf-8" },
+          body: bodyStr
+        });
+        return { confirmed: false, savedIds: [] };
+      }
+      return { confirmed: false, savedIds: [] };
+    }
+
+    async function flushOutboxQueue() {
+      const url = localStorage.getItem(SYNC_URL_KEY) || DEFAULT_GAS_URL;
+      if (!url) return;
+      const box = getOutboxMap();
+      const pendingTickets = Object.values(box);
+      if (pendingTickets.length === 0) return;
+
+      try {
+        const result = await postPayloadToGas(url, { action: "flush_outbox", tickets: pendingTickets });
+        if (result.confirmed && result.savedIds.length > 0) {
+          removeFromOutboxByIds(result.savedIds);
+        }
+      } catch (e) {}
+    }
+
     async function syncPullFromGas(isManual = false) {
       const url = localStorage.getItem(SYNC_URL_KEY) || DEFAULT_GAS_URL;
       if (!url) return;
+      await flushOutboxQueue();
       try {
         const bustUrl = url + (url.indexOf("?") === -1 ? "?_t=" : "&_t=") + Date.now();
         const res = await fetch(bustUrl, { method: "GET", cache: "no-store" });
         const data = await res.json();
         if (data && data.ok && Array.isArray(data.tickets)) {
+          const remoteMap = new Map(data.tickets.map((rt) => [rt.id, rt]));
+          const box = getOutboxMap();
+          const confirmedIds = [];
+          Object.keys(box).forEach((id) => {
+            const localItem = box[id];
+            const remoteItem = remoteMap.get(id);
+            if (remoteItem && remoteItem.status === localItem.status && (remoteItem.responseNote || "") === (localItem.responseNote || "")) {
+              confirmedIds.push(id);
+            }
+          });
+          if (confirmedIds.length > 0) {
+            removeFromOutboxByIds(confirmedIds);
+          }
+
           if (data.tickets.length > 0) {
+            const stillPendingOutbox = Object.values(getOutboxMap());
             state.tickets = mergeTicketsPreservingHandled(data.tickets, state.tickets);
-            localStorage.setItem(STORAGE_KEY, JSON.stringify(state.tickets));
+            if (stillPendingOutbox.length > 0) {
+              state.tickets = mergeTicketsPreservingHandled(state.tickets, stillPendingOutbox);
+            }
+            saveTicketsToStorage(false);
             renderAll();
-            if (isManual) showToast("Đã cập nhật ticket mới & giữ nguyên các case bạn đã xử lý!");
+            if (isManual) showToast("Đã đồng bộ đầy đủ & xác nhận an toàn trên Google Sheet!");
           } else if (isManual) {
             showToast("Google Sheet hiện chưa có dữ liệu ticket.");
           }
         }
       } catch (err) {
-        showToast("⚠️ Không đọc được dữ liệu từ Google Sheet!");
+        if (isManual) showToast("⚠️ Không đọc được dữ liệu từ Google Sheet!");
+      }
+    }
+
+    async function syncUpsertTicket(ticketObj) {
+      const url = localStorage.getItem(SYNC_URL_KEY) || DEFAULT_GAS_URL;
+      if (!ticketObj) return;
+      enqueueOutboxTicket(ticketObj);
+      if (!url) return;
+      try {
+        const result = await postPayloadToGas(url, { action: "upsert", ticket: ticketObj });
+        if (result.confirmed) {
+          removeFromOutboxByIds([ticketObj.id]);
+          showToast(`✅ Đã ghi & xác nhận ${ticketObj.id} trên Google Sheet!`);
+        } else {
+          setTimeout(() => { syncPullFromGas(false); }, 1200);
+          showToast(`Đã gửi ${ticketObj.id} lên Google Sheet (đang xác nhận)...`);
+        }
+      } catch (err) {
+        showToast(`⚠️ Mạng yếu: ${ticketObj.id} đã lưu vào hàng đợi và sẽ tự gửi lại!`);
       }
     }
 
@@ -2878,13 +3149,11 @@ function doPost(e) {
       const url = localStorage.getItem(SYNC_URL_KEY) || DEFAULT_GAS_URL;
       if (!url) return;
       try {
-        const res = await fetch(url, {
-          method: "POST",
-          mode: "no-cors",
-          headers: { "Content-Type": "text/plain;charset=utf-8" },
-          body: JSON.stringify({ tickets: state.tickets })
-        });
-        showToast("Đã đồng bộ lên Google Sheet!");
+        const result = await postPayloadToGas(url, { action: "merge_all", tickets: state.tickets });
+        if (result.confirmed) {
+          removeFromOutboxByIds(result.savedIds);
+        }
+        showToast("Đã đồng bộ an toàn lên Google Sheet!");
       } catch (err) {
         showToast("⚠️ Lỗi gửi lên Google Sheet! Kiểm tra mạng hoặc quyền Web App.");
       }
